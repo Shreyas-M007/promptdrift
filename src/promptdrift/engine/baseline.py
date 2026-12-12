@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 from datetime import UTC, datetime
@@ -12,6 +11,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from promptdrift import __version__
+from promptdrift.engine.provenance import compute_run_output_hash
 from promptdrift.errors import BaselineError
 from promptdrift.models import (
     Baseline,
@@ -101,11 +101,41 @@ def calculate_fisher_exact_less(
     return min(1.0, max(0.0, numer / denom))
 
 
+def _base_assertion_label(ev: EvaluationResult) -> str:
+    if ev.turn is not None:
+        prefix = f"turn {ev.turn}: "
+        if ev.assertion.startswith(prefix):
+            return ev.assertion[len(prefix) :]
+    return ev.assertion
+
+
+def _is_multi_or_turn_scoped(test: TestCase) -> bool:
+    return test.is_multi_turn or any(a.turn is not None for a in test.assertions)
+
+
 def has_behavioral_failure(
     evaluations: list[EvaluationResult], test: TestCase | None = None
 ) -> bool:
     """Return True if any fail-severity behavioral contract failed in a probe."""
     if test is not None:
+        if _is_multi_or_turn_scoped(test):
+            op_labels = {
+                a.label for a in test.assertions if a.type in OPERATIONAL_ASSERTIONS
+            }
+            beh_labels = {
+                a.label for a in test.assertions if a.type not in OPERATIONAL_ASSERTIONS
+            }
+            for ev in evaluations:
+                if ev.passed or ev.severity != "fail":
+                    continue
+                if ev.turn is None and ev.assertion in test.thresholds:
+                    continue
+                base = _base_assertion_label(ev)
+                if base == "output.format" or base in beh_labels:
+                    return True
+                if base not in op_labels and base not in OPERATIONAL_ASSERTIONS:
+                    return True
+            return False
         assertion_fail = any(
             not result.passed
             and result.severity == "fail"
@@ -129,6 +159,18 @@ def has_operational_failure(
 ) -> bool:
     """Return True if any fail-severity operational assertion or threshold failed."""
     if test is not None:
+        if _is_multi_or_turn_scoped(test):
+            op_labels = {
+                a.label for a in test.assertions if a.type in OPERATIONAL_ASSERTIONS
+            }
+            for ev in evaluations:
+                if ev.passed or ev.severity != "fail":
+                    continue
+                if ev.turn is None and ev.assertion in test.thresholds:
+                    return True
+                if _base_assertion_label(ev) in op_labels:
+                    return True
+            return False
         assertion_fail = any(
             not result.passed
             and result.severity == "fail"
@@ -281,7 +323,7 @@ def build_distribution(runs: list[TestRun], test: TestCase | None = None) -> Bas
     behavioral_passes = 0
 
     for run in runs:
-        output_hashes.append(hashlib.sha256(run.output.encode()).hexdigest())
+        output_hashes.append(compute_run_output_hash(run))
         if run.latency_ms is not None:
             latencies.append(run.latency_ms)
         tokens = 0
@@ -353,7 +395,8 @@ def baseline_from_report(
             dist = build_distribution(runs_by_test[run.test_id], test=test_case)
 
         tests[run.test_id] = BaselineTest(
-            output_hash=hashlib.sha256(run.output.encode()).hexdigest(),
+            output_hash=compute_run_output_hash(run),
+            turn_output_hashes=[turn.output_hash for turn in run.turns],
             provenance=run.provenance,
             status=run.status,
             assertions={evaluation.assertion: evaluation.passed for evaluation in run.evaluations},
