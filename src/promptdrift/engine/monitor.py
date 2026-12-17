@@ -374,7 +374,9 @@ async def _acollect_monitor_responses(
     concurrency = active.provider.resilience.concurrency
     sem = asyncio.Semaphore(concurrency)
 
-    async def _bounded_probe(test: TestCase, rendered: RenderedInputs) -> tuple[TestRun, bool] | None:
+    async def _bounded_probe(
+        test: TestCase, rendered: RenderedInputs
+    ) -> tuple[TestRun, bool] | None:
         async with sem:
             return await _aprobe_sample(provider, test, rendered, active)
 

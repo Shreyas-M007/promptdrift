@@ -113,11 +113,17 @@ tests:
 """,
             encoding="utf-8",
         )
-        with pytest.raises(ConfigError, match="exactly one of 'prompt' or 'messages'"):
+        with pytest.raises(
+            ConfigError,
+            match="Exactly one of 'prompt', 'prompt_text', or 'messages' must be provided",
+        ):
             load_config(cfg_file)
 
     def test_rejects_missing_both_prompt_and_messages(self):
-        with pytest.raises(ValidationError, match="exactly one of 'prompt' or 'messages'"):
+        with pytest.raises(
+            ValidationError,
+            match="Exactly one of 'prompt', 'prompt_text', or 'messages' must be provided",
+        ):
             DriftTestCase(id="neither")
 
     def test_rejects_empty_messages_list(self):
