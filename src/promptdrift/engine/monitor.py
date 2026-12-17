@@ -18,6 +18,7 @@ from promptdrift.engine.baseline import (
     calculate_wilson_interval,
     has_behavioral_failure,
     has_operational_failure,
+    is_behavioral_outcome_resolved,
     load_baseline,
     resolve_calibrated_probe_stats,
 )
@@ -60,6 +61,7 @@ def _diagnose(
     legacy_behavioral_aliases: set[str] | None = None,
     ambiguous_assertion_names: set[str] | None = None,
     strict_identifier_mapping: bool = False,
+    evaluated_behavioral_samples: int | None = None,
 ) -> tuple[Diagnosis, str, list[str]]:
     """Triage monitoring evidence using a consistent diagnosis-priority policy.
 
@@ -80,10 +82,20 @@ def _diagnose(
        statistics preserved in ``evidence``.
     """
     completed_samples = max(0, samples - errors)
-    probe_passes = max(0, completed_samples - behavioral_failures)
+    behavioral_samples = (
+        completed_samples
+        if evaluated_behavioral_samples is None
+        else max(0, min(completed_samples, evaluated_behavioral_samples))
+    )
+    unresolved_behavioral_samples = max(0, completed_samples - behavioral_samples)
+    probe_passes = max(0, behavioral_samples - behavioral_failures)
     evidence = [
         f"{completed_samples}/{samples} probes completed; {failures} failed contracts; {changes} changed outputs."
     ]
+    if unresolved_behavioral_samples > 0:
+        evidence.append(
+            f"{unresolved_behavioral_samples}/{completed_samples} completed probes halted early before all behavioral checks ran and were excluded from behavioral pass-rate denominators."
+        )
     evidence.extend(sorted(response_signals))
     changed_fields = []
     if old and old.provenance:
@@ -122,18 +134,23 @@ def _diagnose(
         if completed_samples == 0:
             evidence.append("0 completed probes available for behavioral evaluation.")
             return
-        completed_pass_rate = probe_passes / completed_samples
+        if behavioral_samples == 0:
+            evidence.append(
+                f"0 probes completed full behavioral evaluation; {errors}/{samples} probes had provider errors."
+            )
+            return
+        completed_pass_rate = probe_passes / behavioral_samples
         completed_lower_ci, completed_upper_ci = calculate_wilson_interval(
-            probe_passes, completed_samples, confidence=0.95
+            probe_passes, behavioral_samples, confidence=0.95
         )
         evidence.append(
-            f"Completed behavioral probes: {probe_passes}/{completed_samples} "
+            f"Completed behavioral probes: {probe_passes}/{behavioral_samples} "
             f"({completed_pass_rate:.1%}), 95% Wilson CI [{completed_lower_ci:.1%}, {completed_upper_ci:.1%}]; "
             f"{errors}/{samples} probes had provider errors."
         )
-        if completed_samples < MIN_CALIBRATED_MONITOR_SAMPLES:
+        if behavioral_samples < MIN_CALIBRATED_MONITOR_SAMPLES:
             evidence.append(
-                f"Completed monitoring sample count ({completed_samples}) is below minimum "
+                f"Completed monitoring sample count ({behavioral_samples}) is below minimum "
                 f"({MIN_CALIBRATED_MONITOR_SAMPLES}) for statistical inference."
             )
 
@@ -218,28 +235,39 @@ def _diagnose(
                     "Calibrated baseline distribution is incomplete or incompatible; cannot establish behavioral drift.",
                     evidence,
                 )
+        elif behavioral_samples <= 0:
+            evidence.append(
+                "No completed monitoring probes evaluated behavioral contracts after early termination."
+            )
+            if errors:
+                return _provider_error_result()
+            return (
+                "insufficient_evidence",
+                "Completed probes halted early before behavioral contracts could be evaluated.",
+                evidence,
+            )
         else:
             lower_ci, upper_ci = calculate_wilson_interval(base_passes, base_total, confidence=0.95)
-            probe_pass_rate = probe_passes / completed_samples
+            probe_pass_rate = probe_passes / behavioral_samples
             probe_lower_ci, probe_upper_ci = calculate_wilson_interval(
-                probe_passes, completed_samples, confidence=0.95
+                probe_passes, behavioral_samples, confidence=0.95
             )
             evidence.append(
                 f"Calibrated reference distribution ({base_total} baseline samples): "
                 f"baseline probe pass rate {base_passes}/{base_total} ({base_passes / base_total:.1%}), "
                 f"95% Wilson CI [{lower_ci:.1%}, {upper_ci:.1%}]; "
-                f"probe pass rate {probe_passes}/{completed_samples} ({probe_pass_rate:.1%}), "
+                f"probe pass rate {probe_passes}/{behavioral_samples} ({probe_pass_rate:.1%}), "
                 f"95% Wilson CI [{probe_lower_ci:.1%}, {probe_upper_ci:.1%}]."
             )
             if behavioral_failures > 0:
                 if (
                     base_total < MIN_CALIBRATED_BASELINE_SAMPLES
-                    or completed_samples < MIN_CALIBRATED_MONITOR_SAMPLES
+                    or behavioral_samples < MIN_CALIBRATED_MONITOR_SAMPLES
                 ):
                     evidence.append(
                         f"Calibrated comparison requires at least {MIN_CALIBRATED_BASELINE_SAMPLES} baseline samples "
                         f"and {MIN_CALIBRATED_MONITOR_SAMPLES} completed monitoring samples "
-                        f"(observed {base_total} baseline, {completed_samples} completed monitoring)."
+                        f"(observed {base_total} baseline, {behavioral_samples} completed monitoring)."
                     )
                     if errors:
                         return _provider_error_result()
@@ -250,10 +278,10 @@ def _diagnose(
                     )
 
                 diff_lower, diff_upper = calculate_newcombe_wilson_interval(
-                    base_passes, base_total, probe_passes, completed_samples, confidence=0.95
+                    base_passes, base_total, probe_passes, behavioral_samples, confidence=0.95
                 )
                 p_value = calculate_fisher_exact_less(
-                    probe_passes, completed_samples, base_passes, base_total
+                    probe_passes, behavioral_samples, base_passes, base_total
                 )
                 evidence.append(
                     "Two-proportion comparison: pass-rate difference 95% Newcombe-Wilson CI "
@@ -300,7 +328,7 @@ def _diagnose(
             if errors:
                 return _provider_error_result()
 
-    if behavioral_failures == completed_samples and completed_samples >= 2:
+    if behavioral_failures == behavioral_samples and behavioral_samples >= 2:
         if errors:
             return (
                 "observed_model_drift",
@@ -314,7 +342,7 @@ def _diagnose(
         )
     if errors:
         return _provider_error_result()
-    if 0 < behavioral_failures < completed_samples:
+    if 0 < behavioral_failures < behavioral_samples:
         return (
             "stochastic_behavior",
             "Repeated probes disagree on behavioral contracts; investigate variability, not a confirmed model update.",
@@ -441,7 +469,9 @@ def monitor_suite(
     results = []
     for (test, _, provenance), sample_results in zip(prepared, all_responses, strict=True):
         old = baseline.tests.get(test.id)
-        failures = behavioral_failures = operational_failures = errors = changes = warnings = 0
+        failures = behavioral_failures = evaluated_behavioral_samples = operational_failures = (
+            errors
+        ) = changes = warnings = 0
         signals: set[str] = set()
         observed_output_hash: str | None = None
         observed_turn_hashes: list[str] = []
@@ -513,14 +543,12 @@ def monitor_suite(
             status = run.status
             failures += status == "FAIL"
             warnings += status == "WARN"
-            is_multi_or_turn_scoped = test.is_multi_turn or any(
-                a.turn is not None for a in test.assertions
+            sample_beh_failed = sample_behavioral_failure or has_behavioral_failure(
+                run.evaluations, test
             )
-            behavioral_failures += (
-                sample_behavioral_failure
-                if is_multi_or_turn_scoped
-                else has_behavioral_failure(run.evaluations, test)
-            )
+            behavioral_failures += sample_beh_failed
+            if sample_beh_failed or is_behavioral_outcome_resolved(run, test):
+                evaluated_behavioral_samples += 1
             operational_failures += has_operational_failure(run.evaluations, test)
             observed = run.provenance or provenance
             observed_output_hash = compute_run_output_hash(run)
@@ -598,6 +626,7 @@ def monitor_suite(
             legacy_behavioral_aliases=legacy_behavioral_aliases,
             ambiguous_assertion_names=ambiguous_names,
             strict_identifier_mapping=True,
+            evaluated_behavioral_samples=evaluated_behavioral_samples,
         )
         status = (
             "ERROR"

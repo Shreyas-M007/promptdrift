@@ -15,7 +15,14 @@ from pydantic import ValidationError
 from rich.console import Console
 
 from promptdrift.config import load_config
-from promptdrift.engine.baseline import load_baseline, write_baseline
+from promptdrift.engine.baseline import (
+    build_distribution,
+    has_behavioral_failure,
+    has_operational_failure,
+    is_behavioral_outcome_resolved,
+    load_baseline,
+    write_baseline,
+)
 from promptdrift.engine.monitor import monitor_suite
 from promptdrift.engine.provenance import digest, fingerprint
 from promptdrift.engine.regression import compare_to_baseline
@@ -917,3 +924,162 @@ tests:
         assert mon.tests[0].samples_detail[0].status == "ERROR"
         assert calls == 2  # Turn 3 was not called after Turn 2 ProviderError
         assert "SECRET_PROVIDER_ERROR_BODY" not in mon.model_dump_json()
+
+
+class TestMultiTurnCalibrationAndClassificationEdgeCases:
+    def test_shared_assertion_name_across_turns_preserves_identity(self, tmp_path: Path):
+        cfg_file = tmp_path / "promptdrift.yaml"
+        cfg_file.write_text(
+            """version: 2
+provider: {type: mock, model: echo}
+tests:
+  - id: op_then_beh_shared
+    messages:
+      - role: user
+        content: "hello"
+    turns:
+      - content: "follow up"
+    assertions:
+      - type: max_tokens
+        value: 0
+        name: shared
+        turn: 1
+      - type: contains
+        value: "follow up"
+        name: shared
+        turn: 2
+  - id: beh_then_op_shared
+    messages:
+      - role: user
+        content: "hello"
+    turns:
+      - content: "follow up"
+    assertions:
+      - type: contains
+        value: "missing"
+        name: shared
+        turn: 1
+      - type: max_tokens
+        value: 0
+        name: shared
+        turn: 2
+""",
+            encoding="utf-8",
+        )
+        cfg, path = load_config(cfg_file)
+        report = run_suite(cfg, path)
+        op_run, beh_run = report.tests
+        op_test, beh_test = cfg.tests
+
+        assert len(op_run.turns) == 1
+        assert has_operational_failure(op_run.evaluations, op_test) is True
+        assert has_behavioral_failure(op_run.evaluations, op_test) is False
+
+        assert len(beh_run.turns) == 1
+        assert has_behavioral_failure(beh_run.evaluations, beh_test) is True
+        assert has_operational_failure(beh_run.evaluations, beh_test) is False
+
+    def test_unscoped_named_assertion_colliding_with_threshold_remains_behavioral(
+        self, tmp_path: Path
+    ):
+        cfg_file = tmp_path / "promptdrift.yaml"
+        cfg_file.write_text(
+            """version: 2
+provider: {type: mock, model: echo}
+tests:
+  - id: threshold_name_collision
+    messages:
+      - role: user
+        content: "hello"
+    thresholds:
+      latency_ms: 10000
+    assertions:
+      - type: contains
+        value: "missing"
+        name: latency_ms
+""",
+            encoding="utf-8",
+        )
+        cfg, path = load_config(cfg_file)
+        report = run_suite(cfg, path)
+        run = report.tests[0]
+        test = cfg.tests[0]
+
+        assert has_behavioral_failure(run.evaluations, test) is True
+        assert has_operational_failure(run.evaluations, test) is False
+        dist = build_distribution([run], test=test)
+        assert dist.behavioral_passes == 0
+        assert dist.behavioral_samples == 1
+
+    def test_early_operational_stop_excludes_unresolved_samples_from_behavioral_stats(
+        self, tmp_path: Path, monkeypatch
+    ):
+        cfg_file = tmp_path / "promptdrift.yaml"
+        cfg_file.write_text(
+            """version: 2
+provider: {type: mock, model: echo}
+tests:
+  - id: two_turn_op_abort
+    messages:
+      - role: user
+        content: "turn one"
+    turns:
+      - content: "turn two expected"
+    assertions:
+      - type: max_tokens
+        value: 5
+        turn: 1
+      - type: contains
+        value: "turn two expected"
+""",
+            encoding="utf-8",
+        )
+        cfg, path = load_config(cfg_file)
+        test = cfg.tests[0]
+
+        # Healthy calibration baseline (6 samples with both turns passing).
+        base_runs = [run_suite(cfg, path).tests[0] for _ in range(6)]
+        healthy_report = run_suite(cfg, path)
+        write_baseline(
+            tmp_path / cfg.baseline.path,
+            healthy_report,
+            runs_by_test={test.id: base_runs},
+            tests_by_id={test.id: test},
+        )
+
+        # Now make turn 1 output exceed max_tokens=5 so turn 1 aborts operationally before turn 2 runs.
+        monkeypatch.setattr(
+            MockProvider,
+            "complete_messages",
+            lambda self, messages, *, temperature, max_output_tokens: ModelResponse(
+                output="one two three four five six seven",
+                input_tokens=2,
+                output_tokens=7,
+                latency_ms=1.0,
+                model="echo",
+                provider="mock",
+            ),
+        )
+        aborted_run = run_suite(cfg, path).tests[0]
+        assert len(aborted_run.turns) == 1
+        assert has_operational_failure(aborted_run.evaluations, test) is True
+        assert has_behavioral_failure(aborted_run.evaluations, test) is False
+        assert is_behavioral_outcome_resolved(aborted_run, test) is False
+
+        # Calibration excludes unresolved samples: all-unresolved yields None/None; mixed excludes unresolved.
+        all_unresolved_dist = build_distribution([aborted_run, aborted_run], test=test)
+        assert all_unresolved_dist.behavioral_passes is None
+        assert all_unresolved_dist.behavioral_samples is None
+
+        mixed_dist = build_distribution([base_runs[0], aborted_run], test=test)
+        assert mixed_dist.samples == 2
+        assert mixed_dist.behavioral_passes == 1
+        assert mixed_dist.behavioral_samples == 1
+
+        mon = monitor_suite(cfg, path, samples=2)
+        case = mon.tests[0]
+        assert case.diagnosis == "insufficient_evidence"
+        assert "2/2" not in " ".join(case.evidence).split("Calibrated")[
+            0
+        ] or "halted early" in " ".join(case.evidence)
+        assert all("probe pass rate 2/2" not in line for line in case.evidence)
