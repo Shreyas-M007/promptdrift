@@ -119,12 +119,8 @@ def has_behavioral_failure(
     """Return True if any fail-severity behavioral contract failed in a probe."""
     if test is not None:
         if _is_multi_or_turn_scoped(test):
-            op_labels = {
-                a.label for a in test.assertions if a.type in OPERATIONAL_ASSERTIONS
-            }
-            beh_labels = {
-                a.label for a in test.assertions if a.type not in OPERATIONAL_ASSERTIONS
-            }
+            op_labels = {a.label for a in test.assertions if a.type in OPERATIONAL_ASSERTIONS}
+            beh_labels = {a.label for a in test.assertions if a.type not in OPERATIONAL_ASSERTIONS}
             for ev in evaluations:
                 if ev.passed or ev.severity != "fail":
                     continue
@@ -160,9 +156,7 @@ def has_operational_failure(
     """Return True if any fail-severity operational assertion or threshold failed."""
     if test is not None:
         if _is_multi_or_turn_scoped(test):
-            op_labels = {
-                a.label for a in test.assertions if a.type in OPERATIONAL_ASSERTIONS
-            }
+            op_labels = {a.label for a in test.assertions if a.type in OPERATIONAL_ASSERTIONS}
             for ev in evaluations:
                 if ev.passed or ev.severity != "fail":
                     continue
